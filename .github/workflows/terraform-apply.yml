@@ -1,0 +1,120 @@
+name: Terraform Apply & Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - 'src/**'
+
+permissions:
+  contents: read
+
+jobs:
+  security-scan:
+    name: Security Scan (tfsec)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run tfsec security scan
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          working_directory: terraform
+          soft_fail: false
+
+  package-lambda:
+    name: Package Lambda Function
+    runs-on: ubuntu-latest
+    needs: security-scan
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Package Lambda
+        run: |
+          cd src
+          pip install -r requirements.txt -t ./package/ 2>/dev/null || true
+          cp lambda_function.py ./package/
+          cd package
+          zip -r ../../lambda_function.zip .
+          echo "Lambda package created successfully"
+
+      - name: Upload Lambda artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lambda-package
+          path: lambda_function.zip
+          retention-days: 1
+
+  terraform-apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    needs: package-lambda
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: us-east-1
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download Lambda artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lambda-package
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.7.0
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: terraform
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve
+        working-directory: terraform
+
+      - name: Get Outputs
+        id: outputs
+        run: |
+          echo "lambda_arn=$(terraform output -raw lambda_arn)" >> $GITHUB_OUTPUT
+          echo "api_endpoint=$(terraform output -raw api_endpoint)" >> $GITHUB_OUTPUT
+        working-directory: terraform
+
+      - name: Notify Success via SNS
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          aws sns publish \
+            --topic-arn ${{ secrets.SNS_TOPIC_ARN }} \
+            --message "✅ Deployment successful! Lambda: ${{ steps.outputs.outputs.lambda_arn }} | API: ${{ steps.outputs.outputs.api_endpoint }} | Triggered by: ${{ github.actor }}" \
+            --subject "Pipeline Deploy Success - $(date '+%Y-%m-%d %H:%M:%S')" \
+            --region us-east-1 || echo "SNS notification skipped"
+
+  notify-failure:
+    name: Notify Failure
+    runs-on: ubuntu-latest
+    needs: [security-scan, package-lambda, terraform-apply]
+    if: failure()
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Notify Failure via SNS
+        run: |
+          aws sns publish \
+            --topic-arn ${{ secrets.SNS_TOPIC_ARN }} \
+            --message "❌ Deployment FAILED! Repo: ${{ github.repository }} | Branch: ${{ github.ref }} | Triggered by: ${{ github.actor }} | Check logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --subject "Pipeline Deploy FAILED - $(date '+%Y-%m-%d %H:%M:%S')" \
+            --region us-east-1 || echo "SNS notification skipped"
